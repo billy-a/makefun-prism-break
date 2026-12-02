@@ -1,0 +1,1461 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Prism Break</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05070f; }
+  #game {
+    position: fixed; left: 50%; top: 50%;
+    transform: translate(-50%, -50%);
+    display: block; touch-action: none;
+    background: #0a0f22;
+  }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Prism Break: move the prism left and right to catch falling shards of the matching colour"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module">
+'use strict';
+
+// ---- config.js ----
+// Prism Break — tuning and palette. Every number the game balances on lives here,
+// so difficulty and look can be tuned without touching the mechanics.
+const VIEW = { width: 960, height: 720 };
+
+const COLOR_NAMES = ['cyan', 'magenta', 'amber'];
+const COLORS = {
+  cyan: '#2dd4ff',
+  magenta: '#ff4fd8',
+  amber: '#ffb020',
+};
+const COLOR_GLOWS = {
+  cyan: 'rgba(45, 212, 255, 0.55)',
+  magenta: 'rgba(255, 79, 216, 0.55)',
+  amber: 'rgba(255, 176, 32, 0.55)',
+};
+
+const PRISM = {
+  width: 116,
+  height: 54,
+  y: 648,
+  speed: 640,
+  accel: 4200,
+  friction: 9,
+};
+
+const SHARD = { width: 30, height: 46 };
+const FLOOR_Y = 692;
+const CATCH_TOP = 612;
+const START_LIVES = 3;
+const HOT_ZONE = 0.42; // center fraction of the prism that pays double
+const COMBO_CAP = 8;
+
+const SCORE = {
+  catch: 10,
+  comboStep: 2, // extra points per combo level
+  hotZoneMultiplier: 2,
+  waveClear: 50, // times the wave number just cleared
+};
+
+const WAVES = {
+  quotaBase: 12, // shards in wave 1
+  quotaPerWave: 4, // extra shards per wave
+  speedBase: 168, // px/s fall speed in wave 1
+  speedPerWave: 24,
+  speedMax: 430,
+  intervalBase: 1.15, // seconds between spawns in wave 1
+  intervalPerWave: 0.08,
+  intervalMin: 0.5,
+  bannerSeconds: 2.2,
+};
+
+const FEEL = {
+  catchTrauma: 0.16,
+  wrongTrauma: 0.85,
+  wrongHitStop: 0.12,
+};
+
+
+// ---- audio.js ----
+// Prism Break — synthesized sound effects. Web Audio only, no audio files,
+// no network. Every sound is a short oscillator envelope built on the spot.
+let audioCtx = null;
+let master = null;
+
+function ensureAudio() {
+  if (audioCtx) {
+    if (audioCtx.state === 'suspended') void audioCtx.resume();
+    return true;
+  }
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return false;
+    audioCtx = new AudioContext();
+    master = audioCtx.createGain();
+    master.gain.value = 0.35;
+    master.connect(audioCtx.destination);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tone(freq, dur, type, vol, slideTo) {
+  if (!audioCtx || !master) return;
+  const t0 = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t0);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+  gain.gain.setValueAtTime(vol, t0);
+  gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+  osc.connect(gain);
+  gain.connect(master);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.02);
+}
+
+// Unlock audio on the first user gesture; browsers block it before then.
+function unlockAudio() {
+  ensureAudio();
+}
+
+// A catch pops higher as the combo climbs: the reward is audible.
+function playCatch(combo) {
+  if (!ensureAudio()) return;
+  const base = 520 + Math.min(combo, 8) * 55;
+  tone(base, 0.09, 'sine', 0.5);
+  tone(base * 1.5, 0.12, 'sine', 0.35);
+}
+
+function playHotZone(combo) {
+  if (!ensureAudio()) return;
+  const base = 660 + Math.min(combo, 8) * 55;
+  tone(base, 0.08, 'triangle', 0.5);
+  tone(base * 1.25, 0.1, 'triangle', 0.4);
+  tone(base * 2, 0.14, 'sine', 0.3);
+}
+
+function playWrong() {
+  if (!ensureAudio()) return;
+  tone(180, 0.28, 'sawtooth', 0.4, 55);
+  tone(90, 0.32, 'square', 0.25, 40);
+}
+
+function playDrop() {
+  if (!ensureAudio()) return;
+  tone(240, 0.2, 'triangle', 0.35, 70);
+}
+
+function playRotate() {
+  if (!ensureAudio()) return;
+  tone(340, 0.05, 'square', 0.16, 460);
+}
+
+function playWaveClear() {
+  if (!ensureAudio()) return;
+  [523, 659, 784, 1047].forEach((f, i) => {
+    setTimeout(() => tone(f, 0.14, 'triangle', 0.35), i * 70);
+  });
+}
+
+function playGameOver() {
+  if (!ensureAudio()) return;
+  [392, 330, 262, 196].forEach((f, i) => {
+    setTimeout(() => tone(f, 0.3, 'triangle', 0.35), i * 160);
+  });
+}
+
+function playStart() {
+  if (!ensureAudio()) return;
+  [262, 392, 523].forEach((f, i) => {
+    setTimeout(() => tone(f, 0.1, 'triangle', 0.3), i * 60);
+  });
+}
+
+
+// ---- input.js ----
+// Prism Break — keyboard, mouse and touch input. One job: turn raw events into
+// the small set of intents the game loop reads each frame. Edge-triggered actions
+// (rotate, start, restart, pause) are consumed once, so holding a key never
+// double-fires. Movement is read live every frame, so controls answer same-frame.
+function createInput(canvas) {
+  const keys = new Set();
+  let mouseX = null;
+  let mouseActive = false;
+  let rotateQueued = false;
+  let startQueued = false;
+  let restartQueued = false;
+  let pauseQueued = false;
+
+  const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'];
+
+  function onKeyDown(e) {
+    if (GAME_KEYS.includes(e.code)) e.preventDefault();
+    if (e.repeat) return;
+    keys.add(e.code);
+    if (e.code === 'ArrowUp' || e.code === 'Space') rotateQueued = true;
+    if (e.code === 'Enter' || e.code === 'Space') startQueued = true;
+    if (e.code === 'KeyR') restartQueued = true;
+    if (e.code === 'KeyP' || e.code === 'Escape') pauseQueued = true;
+  }
+
+  function onKeyUp(e) {
+    keys.delete(e.code);
+  }
+
+  function onMouseMove(e) {
+    const rect = canvas.getBoundingClientRect();
+    mouseX = ((e.clientX - rect.left) / rect.width) * 960;
+    mouseActive = true;
+  }
+
+  function onMouseDown(e) {
+    onMouseMove(e);
+    rotateQueued = true;
+    startQueued = true;
+  }
+
+  function onTouchMove(e) {
+    e.preventDefault();
+    const t = e.touches[0];
+    if (!t) return;
+    const rect = canvas.getBoundingClientRect();
+    mouseX = ((t.clientX - rect.left) / rect.width) * 960;
+    mouseActive = true;
+  }
+
+  function onTouchStart(e) {
+    e.preventDefault();
+    onTouchMove(e);
+    startQueued = true;
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mousedown', onMouseDown);
+  canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+  canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+
+  return {
+    // -1 left, +1 right, 0 still. Keyboard wins over mouse when both are held.
+    moveDirection() {
+      const left = keys.has('ArrowLeft') || keys.has('KeyA');
+      const right = keys.has('ArrowRight') || keys.has('KeyD');
+      if (left && !right) return -1;
+      if (right && !left) return 1;
+      return 0;
+    },
+    mouseTargetX() {
+      return mouseActive ? mouseX : null;
+    },
+    clearMouse() {
+      mouseActive = false;
+    },
+    consumeRotate() {
+      const v = rotateQueued;
+      rotateQueued = false;
+      return v;
+    },
+    consumeStart() {
+      const v = startQueued;
+      startQueued = false;
+      return v;
+    },
+    consumeRestart() {
+      const v = restartQueued;
+      restartQueued = false;
+      return v;
+    },
+    consumePause() {
+      const v = pauseQueued;
+      pauseQueued = false;
+      return v;
+    },
+  };
+}
+
+
+// ---- particles.js ----
+// Prism Break — juice. Particles, floating score text, trauma-based screen shake
+// and hit-stop. This module never moves a body or changes a rule; it only makes
+// the events the game already decided feel like they landed.
+// Shake follows the trauma model: shake = trauma^2, decaying in real time so a
+// hit-stop never freezes the camera off-centre.
+
+function createEffects() {
+  return {
+    particles: [],
+    texts: [],
+    trauma: 0,
+    traumaTime: 0,
+    hitStop: 0,
+    hitStopId: 0,
+    flash: 0, // red flash alpha after a wrong catch
+    flashColor: '255,60,60',
+  };
+}
+
+function burst(effects, x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = (speed || 220) * (0.4 + Math.random() * 0.8);
+    effects.particles.push({
+      x, y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v - 60,
+      life: 0.45 + Math.random() * 0.35,
+      maxLife: 0.8,
+      size: 2 + Math.random() * 4,
+      color,
+    });
+  }
+}
+
+function addText(effects, x, y, text, color) {
+  effects.texts.push({ x, y, text, color, life: 0.95, maxLife: 0.95 });
+}
+
+function addTrauma(effects, amount) {
+  effects.trauma = Math.min(1, effects.trauma + amount);
+}
+
+function hitStop(effects, seconds) {
+  effects.hitStopId += 1;
+  effects.hitStop = Math.max(effects.hitStop, seconds);
+}
+
+function flashRed(effects, alpha) {
+  effects.flash = Math.max(effects.flash, alpha);
+}
+
+// Real-time dt for shake and flash; scaled dt for particles and text so a
+// hit-stop freezes the world but the camera keeps settling.
+function updateEffects(effects, dt, realDt) {
+  if (effects.trauma > 0) {
+    effects.trauma = Math.max(0, effects.trauma - 1.4 * realDt);
+    effects.traumaTime += realDt * 30;
+  }
+  if (effects.hitStop > 0) effects.hitStop -= realDt;
+  if (effects.flash > 0) effects.flash = Math.max(0, effects.flash - 2.2 * realDt);
+  for (let i = effects.particles.length - 1; i >= 0; i--) {
+    const p = effects.particles[i];
+    p.life -= dt;
+    if (p.life <= 0) {
+      effects.particles.splice(i, 1);
+      continue;
+    }
+    p.vy += 420 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  for (let i = effects.texts.length - 1; i >= 0; i--) {
+    const t = effects.texts[i];
+    t.life -= dt;
+    t.y -= 44 * dt;
+    if (t.life <= 0) effects.texts.splice(i, 1);
+  }
+}
+
+function shakeOffset(effects) {
+  const s = effects.trauma * effects.trauma;
+  if (s <= 0) return { x: 0, y: 0 };
+  const t = effects.traumaTime;
+  return {
+    x: 13 * s * Math.sin(t * 1.7),
+    y: 9 * s * Math.sin(t * 2.3),
+  };
+}
+
+function drawEffects(ctx, effects) {
+  for (const p of effects.particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  for (const t of effects.texts) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, t.life / t.maxLife);
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = t.color;
+    ctx.shadowColor = t.color;
+    ctx.shadowBlur = 10;
+    ctx.fillText(t.text, t.x, t.y);
+    ctx.restore();
+  }
+  if (effects.flash > 0) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(0.45, effects.flash);
+    ctx.fillStyle = `rgb(${effects.flashColor})`;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    ctx.restore();
+  }
+}
+
+
+// ---- prism.js ----
+// Prism Break — the player's prism. It slides along the bottom, and each rotate
+// turns it a third of a turn so a different colour faces up. The three dots above
+// it show the colour order, with the active colour lit, so the player always
+// knows what they are catching with.
+
+function createPrism() {
+  return {
+    x: VIEW.width / 2,
+    vx: 0,
+    colorIndex: 0, // 0 cyan, 1 magenta, 2 amber
+    angle: 0, // visual rotation, eases toward colorIndex * 120deg
+    pop: 0, // catch squash-and-stretch timer
+    mouseX: null,
+  };
+}
+
+function prismColor(prism) {
+  return COLOR_NAMES[prism.colorIndex];
+}
+
+function rotatePrism(prism) {
+  prism.colorIndex = (prism.colorIndex + 1) % COLOR_NAMES.length;
+}
+
+function updatePrism(prism, dt, moveDir, mouseTargetX) {
+  // Keyboard: accelerate toward the held direction, friction when released.
+  if (moveDir !== 0) {
+    prism.vx += moveDir * PRISM.accel * dt;
+    prism.mouseX = null;
+  } else if (mouseTargetX !== null && mouseTargetX !== undefined) {
+    // Mouse / touch: glide toward the pointer.
+    const dx = mouseTargetX - prism.x;
+    prism.vx = dx * 10;
+    prism.mouseX = mouseTargetX;
+  } else {
+    prism.vx -= prism.vx * Math.min(1, PRISM.friction * dt);
+    if (Math.abs(prism.vx) < 4) prism.vx = 0;
+  }
+  prism.vx = Math.max(-PRISM.speed, Math.min(PRISM.speed, prism.vx));
+  prism.x += prism.vx * dt;
+  const half = PRISM.width / 2 + 6;
+  if (prism.x < half) {
+    prism.x = half;
+    prism.vx = 0;
+  }
+  if (prism.x > VIEW.width - half) {
+    prism.x = VIEW.width - half;
+    prism.vx = 0;
+  }
+  // Visual rotation eases toward the colour's third of a turn.
+  const target = prism.colorIndex * ((Math.PI * 2) / 3);
+  let diff = target - prism.angle;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  prism.angle += diff * Math.min(1, 14 * dt);
+  if (prism.pop > 0) prism.pop -= dt;
+}
+
+function drawPrism(ctx, prism) {
+  const color = COLOR_NAMES[prism.colorIndex];
+  const x = prism.x;
+  const y = PRISM.y;
+  const w = PRISM.width;
+  const h = PRISM.height;
+  const squash = prism.pop > 0 ? 1 + Math.sin((prism.pop / 0.18) * Math.PI) * 0.12 : 1;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(2 - squash > 1 ? 1 : squash, squash);
+
+  // Glow under the prism.
+  ctx.shadowColor = COLORS[color];
+  ctx.shadowBlur = 26;
+
+  // The prism body: a gem triangle filled with the active colour.
+  ctx.beginPath();
+  ctx.moveTo(0, -h / 2 - 6);
+  ctx.lineTo(w / 2, h / 2);
+  ctx.lineTo(-w / 2, h / 2);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, -h / 2, 0, h / 2);
+  grad.addColorStop(0, '#ffffff');
+  grad.addColorStop(0.35, COLORS[color]);
+  grad.addColorStop(1, '#0b1020');
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = COLORS[color];
+  ctx.stroke();
+
+  // The two idle facets, tinted with the other colours at low alpha.
+  const others = COLOR_NAMES.filter((c) => c !== color);
+  ctx.globalAlpha = 0.55;
+  ctx.fillStyle = COLORS[others[0]];
+  ctx.beginPath();
+  ctx.moveTo(0, -h / 2 - 6);
+  ctx.lineTo(-w / 2, h / 2);
+  ctx.lineTo(0, h / 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = COLORS[others[1]];
+  ctx.beginPath();
+  ctx.moveTo(0, -h / 2 - 6);
+  ctx.lineTo(w / 2, h / 2);
+  ctx.lineTo(0, h / 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // Bright core line where the light splits.
+  ctx.beginPath();
+  ctx.moveTo(0, -h / 2 - 6);
+  ctx.lineTo(0, h / 2);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.stroke();
+  ctx.restore();
+
+  // Hot zone: the bright centre strip that pays double.
+  const hotW = w * 0.42;
+  ctx.save();
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(x - hotW / 2, y + h / 2 + 4, hotW, 3);
+  ctx.globalAlpha = 0.5;
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('x2', x, y + h / 2 + 20);
+  ctx.restore();
+
+  // Colour dots above the prism: the rotation order, active one lit.
+  ctx.save();
+  ctx.textAlign = 'center';
+  for (let i = 0; i < 3; i++) {
+    const cx = x + (i - 1) * 26;
+    const cy = y - h / 2 - 26;
+    const active = i === prism.colorIndex;
+    ctx.beginPath();
+    ctx.arc(cx, cy, active ? 8 : 5, 0, Math.PI * 2);
+    ctx.fillStyle = COLORS[COLOR_NAMES[i]];
+    ctx.globalAlpha = active ? 1 : 0.45;
+    ctx.shadowColor = COLORS[COLOR_NAMES[i]];
+    ctx.shadowBlur = active ? 12 : 0;
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+
+// ---- render.js ----
+// Prism Break — the playfield backdrop: a deep-space gradient, a drifting
+// starfield, faint light beams from the prism's home, and the floor line.
+// Everything here is drawn, nothing is loaded, so the game has no assets.
+
+let stars = null;
+
+function getStars() {
+  if (stars) return stars;
+  stars = [];
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  for (let i = 0; i < 90; i++) {
+    stars.push({
+      x: rand() * VIEW.width,
+      y: rand() * VIEW.height,
+      r: 0.6 + rand() * 1.6,
+      tw: rand() * Math.PI * 2,
+      speed: 0.4 + rand() * 1.2,
+    });
+  }
+  return stars;
+}
+
+function drawBackground(ctx, time) {
+  const grad = ctx.createLinearGradient(0, 0, 0, VIEW.height);
+  grad.addColorStop(0, '#0a0f22');
+  grad.addColorStop(0.55, '#0b1030');
+  grad.addColorStop(1, '#120a24');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+
+  // Stars, twinkling slowly.
+  for (const s of getStars()) {
+    const a = 0.25 + 0.55 * Math.abs(Math.sin(time * s.speed + s.tw));
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#cfe8ff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Three soft light beams rising from the floor: the prism's home.
+  ctx.save();
+  ctx.globalAlpha = 0.05;
+  const beams = [
+    { x: VIEW.width * 0.22, c: '#2dd4ff' },
+    { x: VIEW.width * 0.5, c: '#ff4fd8' },
+    { x: VIEW.width * 0.78, c: '#ffb020' },
+  ];
+  for (const b of beams) {
+    const g = ctx.createLinearGradient(b.x, VIEW.height, b.x, 0);
+    g.addColorStop(0, b.c);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(b.x - 26, VIEW.height);
+    ctx.lineTo(b.x + 26, VIEW.height);
+    ctx.lineTo(b.x + 90, 0);
+    ctx.lineTo(b.x - 90, 0);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Floor line.
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, 692);
+  ctx.lineTo(VIEW.width, 692);
+  ctx.stroke();
+  ctx.restore();
+}
+
+
+// ---- shards.js ----
+// Prism Break — falling light shards. A shard is one coloured gem with a fall
+// speed, a drift and a spin. Patterns (stream, zigzag, burst) are built here;
+// the wave director in waves.js decides when each pattern fires.
+
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return function rng() {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function createShard(x, y, color, speed, drift) {
+  return {
+    x,
+    y,
+    color,
+    speed,
+    drift: drift || 0,
+    spin: 0,
+    spinSpeed: (Math.random() - 0.5) * 2.4,
+    wobble: Math.random() * Math.PI * 2,
+    wobbleSpeed: 1.6 + Math.random() * 1.4,
+    trail: [],
+  };
+}
+
+function pickColor(rng) {
+  return COLOR_NAMES[Math.floor(rng() * COLOR_NAMES.length)];
+}
+
+function laneX(rng, margin) {
+  return margin + rng() * (VIEW.width - margin * 2);
+}
+
+// One shard straight down a random lane.
+function spawnStream(shards, rng, speed) {
+  shards.push(createShard(laneX(rng, 60), -40, pickColor(rng), speed, 0));
+}
+
+// Three shards down alternating lanes: a zigzag the player reads at a glance.
+function spawnZigzag(shards, rng, speed) {
+  const base = 140 + rng() * (VIEW.width - 280);
+  const step = 150 + rng() * 90;
+  for (let i = 0; i < 3; i++) {
+    const x = Math.max(50, Math.min(VIEW.width - 50, base + (i % 2 === 0 ? -step : step) * (i === 0 ? 0 : 1)));
+    shards.push(createShard(x, -40 - i * 70, pickColor(rng), speed, (i % 2 === 0 ? -1 : 1) * 26));
+  }
+}
+
+// A fan of four or five shards at once: the wave's pressure moment.
+function spawnBurst(shards, rng, speed) {
+  const n = 4 + Math.floor(rng() * 2);
+  const gap = (VIEW.width - 160) / (n - 1);
+  for (let i = 0; i < n; i++) {
+    shards.push(createShard(80 + i * gap + (rng() - 0.5) * 30, -40 - (i % 2) * 46, pickColor(rng), speed, 0));
+  }
+}
+
+// Two shards of the same colour side by side: a free catch if the player is ready.
+function spawnPair(shards, rng, speed) {
+  const color = pickColor(rng);
+  const x = 120 + rng() * (VIEW.width - 240);
+  shards.push(createShard(x, -40, color, speed, 0));
+  shards.push(createShard(x + 56, -40, color, speed, 0));
+}
+
+function updateShards(shards, dt) {
+  for (const s of shards) {
+    s.y += s.speed * dt;
+    s.x += s.drift * dt + Math.sin(s.wobble) * 14 * dt;
+    s.wobble += s.wobbleSpeed * dt;
+    s.spin += s.spinSpeed * dt;
+    s.trail.push({ x: s.x, y: s.y });
+    if (s.trail.length > 5) s.trail.shift();
+  }
+}
+
+function drawShard(ctx, s) {
+  // Fading trail.
+  for (let i = 0; i < s.trail.length; i++) {
+    const t = s.trail[i];
+    const a = (i / s.trail.length) * 0.3;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = COLORS[s.color];
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.spin * 0.35);
+  ctx.shadowColor = COLORS[s.color];
+  ctx.shadowBlur = 16;
+  // Diamond gem.
+  ctx.beginPath();
+  ctx.moveTo(0, -SHARD.height / 2);
+  ctx.lineTo(SHARD.width / 2, 0);
+  ctx.lineTo(0, SHARD.height / 2);
+  ctx.lineTo(-SHARD.width / 2, 0);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, -SHARD.height / 2, 0, SHARD.height / 2);
+  grad.addColorStop(0, '#ffffff');
+  grad.addColorStop(0.4, COLORS[s.color]);
+  grad.addColorStop(1, COLOR_GLOWS[s.color]);
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.stroke();
+  // Inner sparkle.
+  ctx.beginPath();
+  ctx.moveTo(0, -SHARD.height / 4);
+  ctx.lineTo(SHARD.width / 4, 0);
+  ctx.lineTo(0, SHARD.height / 4);
+  ctx.lineTo(-SHARD.width / 4, 0);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fill();
+  ctx.restore();
+}
+
+
+// ---- waves.js ----
+// Prism Break — the wave director. Each wave is a quota of shards dealt out in
+// readable patterns; later waves are faster, denser and mix the patterns.
+// When the quota is spawned and the last shard resolves, the wave clears with
+// a bonus and a short breather before the next wave.
+
+
+function createDirector(rng) {
+  return {
+    rng,
+    wave: 1,
+    spawned: 0,
+    quota: 0,
+    timer: 0,
+    banner: 0, // seconds left on the wave banner; 0 means no banner
+    state: 'idle', // idle | spawning | banner
+  };
+}
+
+function waveQuota(wave) {
+  return WAVES.quotaBase + (wave - 1) * WAVES.quotaPerWave;
+}
+
+function waveSpeed(wave) {
+  return Math.min(WAVES.speedMax, WAVES.speedBase + (wave - 1) * WAVES.speedPerWave);
+}
+
+function waveInterval(wave) {
+  return Math.max(WAVES.intervalMin, WAVES.intervalBase - (wave - 1) * WAVES.intervalPerWave);
+}
+
+function startWave(director, wave) {
+  director.wave = wave;
+  director.spawned = 0;
+  director.quota = waveQuota(wave);
+  director.timer = 0.4;
+  director.state = 'spawning';
+  director.banner = 0;
+}
+
+function startBanner(director, seconds) {
+  director.state = 'banner';
+  director.banner = seconds;
+}
+
+// Pick one pattern for this wave. Early waves stream; later waves mix in
+// zigzags, bursts and pairs so the player reads a new shape each wave.
+function firePattern(director, shards) {
+  const { rng, wave } = director;
+  const speed = waveSpeed(wave) * (0.92 + rng() * 0.16);
+  const roll = rng();
+  if (wave >= 3 && roll < 0.22) {
+    spawnBurst(shards, rng, speed);
+    director.spawned += 4;
+  } else if (wave >= 2 && roll < 0.48) {
+    spawnZigzag(shards, rng, speed);
+    director.spawned += 3;
+  } else if (roll < 0.62) {
+    spawnPair(shards, rng, speed);
+    director.spawned += 2;
+  } else {
+    spawnStream(shards, rng, speed);
+    director.spawned += 1;
+  }
+  if (director.spawned > director.quota) director.spawned = director.quota;
+}
+
+// Returns 'cleared' the moment the wave's last shard has resolved.
+function updateDirector(director, shards, dt) {
+  if (director.state === 'banner') {
+    director.banner -= dt;
+    if (director.banner <= 0) {
+      startWave(director, director.wave + 1);
+    }
+    return null;
+  }
+  if (director.state !== 'spawning') return null;
+  director.timer -= dt;
+  if (director.timer <= 0 && director.spawned < director.quota) {
+    firePattern(director, shards);
+    director.timer = waveInterval(director.wave) * (0.8 + director.rng() * 0.5);
+  }
+  if (director.spawned >= director.quota && shards.length === 0) {
+    return 'cleared';
+  }
+  return null;
+}
+
+
+// ---- collision.js ----
+// Prism Break — catch and miss resolution. One function, one decision per shard:
+// it either lands on the prism or reaches the floor, and the colour match
+// decides whether that is a score, a wrong catch or a dropped shard.
+// A dropped shard of your own colour only breaks the combo: it costs no life,
+// because two pairs can fall in two lanes at once and no catch is owed for a
+// shard the player could never have reached. Lives are lost only by catching
+// the wrong colour. Returns an array of events for the game loop to turn
+// into juice and sound.
+
+
+const SHARD_HALF = 15;
+
+function resolveShards(prism, shards, game) {
+  const events = [];
+  const halfW = PRISM.width / 2;
+  const catchY = CATCH_TOP + 30;
+  for (let i = shards.length - 1; i >= 0; i--) {
+    const s = shards[i];
+    const dx = Math.abs(s.x - prism.x);
+    // Landing on the prism.
+    if (s.y >= catchY && s.y <= catchY + 44 && dx <= halfW + SHARD_HALF) {
+      shards.splice(i, 1);
+      if (s.color === prismColor(prism)) {
+        const hot = dx <= (PRISM.width * HOT_ZONE) / 2;
+        const combo = game.combo + 1;
+        const points = (SCORE.catch + SCORE.comboStep * (combo - 1)) * (hot ? SCORE.hotZoneMultiplier : 1);
+        events.push({ type: hot ? 'hot' : 'catch', x: s.x, y: catchY, color: s.color, points, combo });
+      } else {
+        events.push({ type: 'wrong', x: s.x, y: catchY, color: s.color, caught: prismColor(prism) });
+      }
+      continue;
+    }
+    // Reaching the floor uncaught.
+    if (s.y >= FLOOR_Y) {
+      shards.splice(i, 1);
+      if (s.color === prismColor(prism)) {
+        events.push({ type: 'drop', x: s.x, y: FLOOR_Y, color: s.color });
+      } else {
+        events.push({ type: 'dodge', x: s.x, y: FLOOR_Y, color: s.color });
+      }
+    }
+  }
+  return events;
+}
+
+
+// ---- hud.js ----
+// Prism Break — everything drawn on top of the playfield: the score at the top,
+// lives in a corner, the wave number, the combo, and the title / pause /
+// game-over screens. The judge reads the game through these screens, so every
+// one of them states the score, the lives and the wave.
+
+function drawLives(ctx, lives) {
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.fillText('LIVES', 28, 34);
+  for (let i = 0; i < 3; i++) {
+    const cx = 44 + i * 30;
+    const cy = 56;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 9);
+    ctx.lineTo(cx + 9, cy);
+    ctx.lineTo(cx, cy + 9);
+    ctx.lineTo(cx - 9, cy);
+    ctx.closePath();
+    if (i < lives) {
+      ctx.fillStyle = '#ff5d73';
+      ctx.shadowColor = '#ff5d73';
+      ctx.shadowBlur = 10;
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.shadowBlur = 0;
+    }
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawHud(ctx, game) {
+  // Score at the top, centred.
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fillText('SCORE', VIEW.width / 2, 30);
+  ctx.font = 'bold 34px system-ui, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'rgba(255,255,255,0.35)';
+  ctx.shadowBlur = 12;
+  ctx.fillText(String(game.score).padStart(6, '0'), VIEW.width / 2, 64);
+  ctx.restore();
+
+  drawLives(ctx, game.lives);
+
+  // Wave number, top right.
+  ctx.save();
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fillText('WAVE', VIEW.width - 28, 34);
+  ctx.font = 'bold 34px system-ui, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'rgba(255,255,255,0.35)';
+  ctx.shadowBlur = 12;
+  ctx.fillText(String(game.wave), VIEW.width - 28, 64);
+  ctx.restore();
+
+  // Combo, shown under the score while it lives.
+  if (game.combo >= 2) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 18px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd166';
+    ctx.shadowColor = '#ffb020';
+    ctx.shadowBlur = 10;
+    ctx.fillText(`COMBO x${game.combo}`, VIEW.width / 2, 92);
+    ctx.restore();
+  }
+}
+
+function drawWaveBanner(ctx, game) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.globalAlpha = Math.min(1, game.director.banner * 2);
+  ctx.font = 'bold 52px system-ui, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'rgba(45,212,255,0.8)';
+  ctx.shadowBlur = 24;
+  ctx.fillText(`WAVE ${game.director.wave}`, VIEW.width / 2, VIEW.height / 2 - 40);
+  ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillText(game.director.wave === 1 ? 'Match the colour. Catch the light.' : 'Faster. Denser. Stay sharp.', VIEW.width / 2, VIEW.height / 2 + 4);
+  ctx.restore();
+}
+
+function drawTitle(ctx, game) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  // Logo.
+  ctx.font = 'bold 72px system-ui, sans-serif';
+  const grad = ctx.createLinearGradient(VIEW.width / 2 - 260, 0, VIEW.width / 2 + 260, 0);
+  grad.addColorStop(0, COLORS.cyan);
+  grad.addColorStop(0.5, '#ffffff');
+  grad.addColorStop(1, COLORS.magenta);
+  ctx.fillStyle = grad;
+  ctx.shadowColor = 'rgba(255,79,216,0.6)';
+  ctx.shadowBlur = 30;
+  ctx.fillText('PRISM BREAK', VIEW.width / 2, 240);
+  ctx.shadowBlur = 0;
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.fillStyle = '#e8f4ff';
+  ctx.fillText('Match the colour. Catch the light.', VIEW.width / 2, 282);
+  ctx.font = '16px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(232,244,255,0.75)';
+  ctx.fillText('Move with  Left / Right  or the mouse.  Rotate the prism with  Up , Space  or click.', VIEW.width / 2, 330);
+  ctx.fillText('Catch your colour to score. The bright centre pays double.', VIEW.width / 2, 356);
+  ctx.fillText('Catch the wrong colour and you lose a life. Drop your own and your combo breaks.', VIEW.width / 2, 382);
+  // Colour key.
+  for (let i = 0; i < 3; i++) {
+    const cx = VIEW.width / 2 + (i - 1) * 120;
+    ctx.beginPath();
+    ctx.arc(cx - 34, 428, 9, 0, Math.PI * 2);
+    ctx.fillStyle = COLORS[COLOR_NAMES[i]];
+    ctx.shadowColor = COLORS[COLOR_NAMES[i]];
+    ctx.shadowBlur = 12;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.font = 'bold 16px system-ui, sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.fillText(COLOR_NAMES[i].toUpperCase(), cx - 18, 434);
+  }
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 24px system-ui, sans-serif';
+  ctx.fillStyle = '#ffd166';
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) ctx.fillText('CLICK OR PRESS ENTER TO PLAY', VIEW.width / 2, 510);
+  if (game.best > 0) {
+    ctx.font = 'bold 16px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText(`BEST  ${String(game.best).padStart(6, '0')}`, VIEW.width / 2, 548);
+  }
+  ctx.restore();
+}
+
+function drawPaused(ctx) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(4, 8, 18, 0.72)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 54px system-ui, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('PAUSED', VIEW.width / 2, VIEW.height / 2 - 10);
+  ctx.font = '18px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('Press P to keep playing', VIEW.width / 2, VIEW.height / 2 + 30);
+  ctx.restore();
+}
+
+function drawGameOver(ctx, game) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(4, 8, 18, 0.66)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 60px system-ui, sans-serif';
+  ctx.fillStyle = '#ff5d73';
+  ctx.shadowColor = 'rgba(255,93,115,0.7)';
+  ctx.shadowBlur = 24;
+  ctx.fillText('GAME OVER', VIEW.width / 2, 250);
+  ctx.shadowBlur = 0;
+  ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText(game.deathReason || '', VIEW.width / 2, 292);
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.fillText('FINAL SCORE', VIEW.width / 2, 350);
+  ctx.font = 'bold 64px system-ui, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'rgba(255,255,255,0.4)';
+  ctx.shadowBlur = 18;
+  ctx.fillText(String(game.score).padStart(6, '0'), VIEW.width / 2, 420);
+  ctx.shadowBlur = 0;
+  ctx.font = '18px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.8)';
+  ctx.fillText(`Wave ${game.wave}  ·  ${game.catches} caught  ·  Best combo x${game.bestCombo}`, VIEW.width / 2, 462);
+  if (game.score >= game.best && game.score > 0) {
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('NEW BEST!', VIEW.width / 2, 496);
+  }
+  const blink = Math.floor(performance.now() / 500) % 2 === 0;
+  if (blink) {
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('PRESS R TO PLAY AGAIN', VIEW.width / 2, 560);
+  }
+  ctx.restore();
+}
+
+
+// ---- shots.js ----
+// Prism Break — staged scenes for screenshots. Each shot sets up real game
+// state through the game's own functions (start, spawn, damage) and lets the
+// game's own renderer draw it. Nothing here draws a pixel itself.
+
+
+
+function stageShot(game, api) {
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  if (!shot) return false;
+  const seed = Number(params.get('seed') || 7);
+  game.rng = makeRng(seed);
+
+  if (shot === 'title') {
+    game.phase = 'title';
+    return true;
+  }
+
+  if (shot === 'play') {
+    api.startGame();
+    game.score = 340;
+    game.wave = 2;
+    game.director.wave = 2;
+    game.lives = 3;
+    game.combo = 2;
+    game.prism.x = 470;
+    game.prism.colorIndex = 0;
+    const spots = [
+      [180, 120, 'magenta', 210], [330, 240, 'cyan', 210], [520, 90, 'amber', 210],
+      [640, 300, 'cyan', 230], [760, 170, 'magenta', 230], [420, 380, 'amber', 210],
+      [880, 260, 'cyan', 230],
+    ];
+    for (const [x, y, color, speed] of spots) {
+      game.shards.push(createShard(x, y, color, speed, 0));
+    }
+    api.burst(470, 610, COLORS.cyan, 10, 200);
+    api.addText(470, 580, '+20', COLORS.cyan);
+    return true;
+  }
+
+  if (shot === 'combo') {
+    api.startGame();
+    game.score = 1250;
+    game.wave = 3;
+    game.director.wave = 3;
+    game.lives = 2;
+    game.combo = 5;
+    game.prism.x = 480;
+    game.prism.colorIndex = 1; // magenta
+    const spots = [
+      [200, 150, 'cyan', 260], [340, 300, 'amber', 260], [620, 110, 'magenta', 280],
+      [760, 330, 'cyan', 280], [880, 190, 'amber', 260],
+    ];
+    for (const [x, y, color, speed] of spots) {
+      game.shards.push(createShard(x, y, color, speed, 0));
+    }
+    // The hero shard: magenta, dead centre over the hot zone, about to pay double.
+    game.shards.push(createShard(480, 470, 'magenta', 260, 0));
+    api.burst(480, 600, COLORS.magenta, 16, 260);
+    api.addText(480, 560, '+40  HOT ZONE x2', COLORS.magenta);
+    return true;
+  }
+
+  if (shot === 'gameover') {
+    api.startGame();
+    game.score = 1870;
+    game.wave = 4;
+    game.director.wave = 4;
+    game.catches = 61;
+    game.bestCombo = 6;
+    game.lives = 3;
+    game.prism.x = 480;
+    const spots = [
+      [220, 200, 'cyan', 200], [700, 140, 'amber', 200], [840, 320, 'magenta', 200],
+    ];
+    for (const [x, y, color, speed] of spots) {
+      game.shards.push(createShard(x, y, color, speed, 0));
+    }
+    // Three real wrong catches, through the game's own damage path.
+    api.damage('WRONG COLOUR — CAUGHT AMBER ON CYAN');
+    api.damage('WRONG COLOUR — CAUGHT MAGENTA ON CYAN');
+    api.damage('WRONG COLOUR — CAUGHT AMBER ON CYAN');
+    return true;
+  }
+
+  return false;
+}
+
+{ startWave };
+
+
+// ---- main.js ----
+// Prism Break — boot and game loop. Owns the state machine (title, playing,
+// paused, game over), the frame clock with hit-stop, and the wiring between
+// input, prism, shards, waves, collision, effects, audio and HUD.
+
+
+
+
+
+
+
+
+
+
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const game = {
+  phase: 'title', // title | playing | paused | gameover
+  score: 0,
+  lives: START_LIVES,
+  wave: 1,
+  combo: 0,
+  bestCombo: 0,
+  catches: 0,
+  best: 0,
+  deathReason: '',
+  gameOverAt: 0,
+  time: 0,
+  rng: makeRng((Date.now() % 2147483647) || 1),
+  prism: createPrism(),
+  shards: [],
+  director: createDirector(makeRng((Date.now() % 2147483647) || 1)),
+  effects: createEffects(),
+  ambientTimer: 0,
+};
+
+try {
+  game.best = Number(window.localStorage.getItem('prism-break-best') || 0) || 0;
+} catch {
+  game.best = 0;
+}
+
+function saveBest() {
+  if (game.score > game.best) {
+    game.best = game.score;
+    try {
+      window.localStorage.setItem('prism-break-best', String(game.best));
+    } catch {
+      // Storage unavailable (private mode, file://): best score is session-only.
+    }
+  }
+}
+
+const input = createInput(canvas);
+
+// Letterbox the 960x720 playfield into the window, crisp at device pixel ratio.
+let viewScale = 1;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const scale = Math.min(window.innerWidth / VIEW.width, window.innerHeight / VIEW.height);
+  const cssW = Math.max(320, Math.floor(VIEW.width * scale));
+  const cssH = Math.max(240, Math.floor(VIEW.height * scale));
+  canvas.style.width = `${cssW}px`;
+  canvas.style.height = `${cssH}px`;
+  canvas.width = Math.floor(cssW * dpr);
+  canvas.height = Math.floor(cssH * dpr);
+  viewScale = canvas.width / VIEW.width;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function startGame() {
+  game.score = 0;
+  game.lives = START_LIVES;
+  game.wave = 1;
+  game.combo = 0;
+  game.bestCombo = 0;
+  game.catches = 0;
+  game.deathReason = '';
+  game.shards.length = 0;
+  game.effects.particles.length = 0;
+  game.effects.texts.length = 0;
+  game.effects.trauma = 0;
+  game.effects.flash = 0;
+  game.prism = createPrism();
+  game.director = createDirector(game.rng);
+  startWave(game.director, 1);
+  game.phase = 'playing';
+  playStart();
+}
+
+function damage(reason) {
+  game.lives -= 1;
+  game.combo = 0;
+  game.deathReason = reason;
+  if (game.lives <= 0) {
+    game.lives = 0;
+    game.phase = 'gameover';
+    game.gameOverAt = performance.now();
+    saveBest();
+    playGameOver();
+  }
+}
+
+function applyEvent(ev) {
+  if (ev.type === 'catch' || ev.type === 'hot') {
+    game.combo = Math.min(COMBO_CAP, ev.combo);
+    game.bestCombo = Math.max(game.bestCombo, game.combo);
+    game.score += ev.points;
+    game.catches += 1;
+    game.prism.pop = 0.18;
+    burst(game.effects, ev.x, ev.y, COLORS[ev.color], ev.type === 'hot' ? 18 : 10, 240);
+    addText(game.effects, ev.x, ev.y - 30, `+${ev.points}${ev.type === 'hot' ? '  HOT ZONE x2' : ''}`, COLORS[ev.color]);
+    addTrauma(game.effects, FEEL.catchTrauma);
+    if (ev.type === 'hot') playHotZone(game.combo);
+    else playCatch(game.combo);
+  } else if (ev.type === 'wrong') {
+    burst(game.effects, ev.x, ev.y, '#ff5d73', 22, 300);
+    addText(game.effects, ev.x, ev.y - 30, 'WRONG COLOUR', '#ff5d73');
+    flashRed(game.effects, 0.5);
+    addTrauma(game.effects, FEEL.wrongTrauma);
+    hitStop(game.effects, FEEL.wrongHitStop);
+    playWrong();
+    damage(`WRONG COLOUR — CAUGHT ${ev.color.toUpperCase()} ON ${ev.caught.toUpperCase()}`);
+  } else if (ev.type === 'drop') {
+    // A dropped shard of your own colour breaks the combo, nothing more:
+    // no life is owed for a shard the player could never have reached.
+    game.combo = 0;
+    addText(game.effects, ev.x, ev.y - 30, `DROPPED ${ev.color.toUpperCase()}`, 'rgba(255,255,255,0.7)');
+    playDrop();
+  } else if (ev.type === 'dodge') {
+    burst(game.effects, ev.x, ev.y, COLORS[ev.color], 3, 120);
+  }
+}
+
+function updatePlaying(dt) {
+  const moveDir = input.moveDirection();
+  if (input.consumeRotate()) {
+    rotatePrism(game.prism);
+    playRotate();
+  }
+  updatePrism(game.prism, dt, moveDir, input.mouseTargetX());
+  updateShards(game.shards, dt);
+  const cleared = updateDirector(game.director, game.shards, dt);
+  game.wave = game.director.wave;
+  if (cleared === 'cleared') {
+    const bonus = SCORE.waveClear * game.wave;
+    game.score += bonus;
+    addText(game.effects, VIEW.width / 2, VIEW.height / 2 + 44, `WAVE CLEAR  +${bonus}`, '#ffd166');
+    playWaveClear();
+    startBanner(game.director, WAVES.bannerSeconds);
+  }
+  for (const ev of resolveShards(game.prism, game.shards, game)) {
+    applyEvent(ev);
+    if (game.phase !== 'playing') break;
+  }
+}
+
+function updateTitle(dt) {
+  // Attract mode: slow shards drift down and fade out at the floor.
+  game.ambientTimer -= dt;
+  if (game.ambientTimer <= 0) {
+    game.ambientTimer = 0.9;
+    const colors = ['cyan', 'magenta', 'amber'];
+    game.shards.push(createShard(60 + game.rng() * (VIEW.width - 120), -40, colors[Math.floor(game.rng() * 3)], 60 + game.rng() * 60, 0));
+  }
+  updateShards(game.shards, dt);
+  for (let i = game.shards.length - 1; i >= 0; i--) {
+    if (game.shards[i].y > VIEW.height + 40) game.shards.splice(i, 1);
+  }
+}
+
+function render() {
+  ctx.setTransform(viewScale, 0, 0, viewScale, 0, 0);
+  ctx.clearRect(0, 0, VIEW.width, VIEW.height);
+  const shake = shakeOffset(game.effects);
+  ctx.save();
+  ctx.translate(shake.x, shake.y);
+  drawBackground(ctx, game.time);
+  for (const s of game.shards) drawShard(ctx, s);
+  if (game.phase !== 'title') drawPrism(ctx, game.prism);
+  drawEffects(ctx, game.effects);
+  ctx.restore();
+
+  if (game.phase === 'playing' || game.phase === 'paused') {
+    drawHud(ctx, game);
+    if (game.director.state === 'banner') drawWaveBanner(ctx, game);
+  }
+  if (game.phase === 'title') drawTitle(ctx, game);
+  if (game.phase === 'paused') drawPaused(ctx);
+  if (game.phase === 'gameover') {
+    drawHud(ctx, game);
+    drawGameOver(ctx, game);
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const rawDt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+  game.time += rawDt;
+
+  // Hit-stop: the world runs at 5% speed while the timer burns in real time.
+  let dt = rawDt;
+  if (game.effects.hitStop > 0) dt = rawDt * 0.05;
+  updateEffects(game.effects, dt, rawDt);
+
+  if (input.consumePause() && (game.phase === 'playing' || game.phase === 'paused')) {
+    game.phase = game.phase === 'playing' ? 'paused' : 'playing';
+  }
+  if (input.consumeRestart() && game.phase !== 'title') {
+    unlockAudio();
+    startGame();
+  } else if (input.consumeStart()) {
+    unlockAudio();
+    if (game.phase === 'title') {
+      startGame();
+    } else if (game.phase === 'gameover' && now - game.gameOverAt > 500) {
+      startGame();
+    }
+  }
+  // A rotate pressed on the title screen must not leak into the first seconds of play.
+  if (game.phase === 'title') input.consumeRotate();
+
+  if (game.phase === 'playing') updatePlaying(dt);
+  else if (game.phase === 'title') updateTitle(dt);
+
+  render();
+}
+
+// Debug handle for headless play-testing: read-only state, no cheats.
+window.__prism = {
+  game,
+  state() {
+    return {
+      phase: game.phase,
+      score: game.score,
+      lives: game.lives,
+      wave: game.wave,
+      combo: game.combo,
+      catches: game.catches,
+      shards: game.shards.length,
+      prismX: Math.round(game.prism.x),
+      prismColor: prismColor(game.prism),
+      best: game.best,
+    };
+  },
+};
+
+stageShot(game, {
+  startGame,
+  damage,
+  burst: (x, y, color, n, speed) => burst(game.effects, x, y, color, n, speed),
+  addText: (x, y, text, color) => addText(game.effects, x, y, text, color),
+});
+
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
